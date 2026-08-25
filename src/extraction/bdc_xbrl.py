@@ -100,6 +100,20 @@ SHARE_CLASS_AXIS = "dim_us-gaap_StatementClassOfStockAxis"
 # Some filers (e.g. Blackstone) report income components split by investment affiliation
 # (unaffiliated / affiliated-noncontrolled / affiliated-controlled) instead of one total.
 AFFILIATION_AXIS = "dim_us-gaap_InvestmentIssuerAffiliationAxis"
+# How far a duration fact's MEASURED window may sit from the requested one and still be
+# accepted as covering the primary period. Absorbs 52/53-week fiscal years and day-count
+# rounding (_months divides by 30.44) without admitting a 6- or 9-month year-to-date row
+# as if it were a quarter. Before this gate, _duration_best returned the row merely
+# CLOSEST to the target, so a filer that tagged no 3-month PIK row silently yielded its
+# YTD figure while period_months still recorded 3 - producing quarters that summed to
+# more than their own fiscal year.
+# YTD sections. Under GAAP a 10-Q's statement of cash flows and statement of changes in
+# net assets are CUMULATIVE year-to-date, not quarterly, so for these the only row a filer
+# publishes is the YTD one. They keep the old permissive "closest row wins" selection;
+# applying the strict gate to them would discard legitimate data (measured: 24 of 32 field
+# losses across four large funds were cash-flow or changes fields).
+DURATION_TOLERANCE_ANY = None
+DURATION_TOLERANCE_MONTHS = 1
 # Fair-value hierarchy (Data Dictionary §6). Investment fair value is tagged by level on
 # this axis (cross-tabbed with asset-type / valuation-technique). First concept wins.
 FV_HIERARCHY_AXIS = "dim_us-gaap_FairValueByFairValueHierarchyLevelAxis"
@@ -486,10 +500,14 @@ class FactSet:
         except Exception:
             return None
 
-    def _duration_best(self, concept: str, target_months: int):
+    def _duration_best(self, concept: str, target_months: int,
+                       tolerance: int | None = DURATION_TOLERANCE_MONTHS):
         """Best non-dimensioned duration row for `concept`: ends on the reporting date
-        and whose length is closest to target_months (3 for 10-Q, 12 for 10-K).
-        This is how we pick the primary quarter and ignore 10-Q year-to-date rows."""
+        and whose length matches target_months (3 for 10-Q, 12 for 10-K) to within
+        `tolerance` months. Rows outside that window - notably 10-Q year-to-date rows -
+        are rejected rather than substituted for the primary period.
+        `tolerance=None` restores the old "closest row wins" behaviour, which is correct
+        for the genuinely YTD statements (see DURATION_TOLERANCE_ANY)."""
         rows = self.df[
             (self.df["concept"] == concept)
             & (self.df["is_dimensioned"] == False)  # noqa: E712
@@ -507,9 +525,14 @@ class FactSet:
         if rows.empty:
             return None
         rows["_md"] = (rows["_m"] - target_months).abs()
+        if tolerance is not None:
+            rows = rows[rows["_md"] <= tolerance]
+            if rows.empty:
+                return None
         return rows.sort_values("_md").iloc[0]
 
-    def _duration_affiliation_sum(self, concept: str, target_months: int) -> float | None:
+    def _duration_affiliation_sum(self, concept: str, target_months: int,
+                                  tolerance: int | None = DURATION_TOLERANCE_MONTHS) -> float | None:
         """Sum a duration concept across investment-affiliation members for the primary
         period. Used when a filer splits income components by affiliation rather than
         reporting one undimensioned total (e.g. Blackstone)."""
@@ -535,26 +558,32 @@ class FactSet:
         if rows.empty:
             return None
         rows["_md"] = (rows["_m"] - target_months).abs()
+        if tolerance is not None:
+            rows = rows[rows["_md"] <= tolerance]
+            if rows.empty:
+                return None
         rows = rows[rows["_md"] == rows["_md"].min()]              # the primary-period window
         rows = rows.drop_duplicates(subset=[AFFILIATION_AXIS])    # one row per affiliation member
         return float(rows["numeric_value"].sum())
 
-    def duration_scalar(self, concepts: list[str], target_months: int) -> Fact:
+    def duration_scalar(self, concepts: list[str], target_months: int,
+                        tolerance: int | None = DURATION_TOLERANCE_MONTHS) -> Fact:
         """First candidate concept with a value for the primary period. For each concept
         we try the undimensioned total first, then fall back to summing across the
         investment-affiliation axis."""
         for concept in concepts:
-            best = self._duration_best(concept, target_months)
+            best = self._duration_best(concept, target_months, tolerance)
             if best is not None:
                 return Fact(value=float(best["numeric_value"]), source=Source.XBRL,
                             confidence=0.97, raw_text=str(best.get("label", "")) or None)
-            summed = self._duration_affiliation_sum(concept, target_months)
+            summed = self._duration_affiliation_sum(concept, target_months, tolerance)
             if summed is not None:
                 return Fact(value=summed, source=Source.XBRL, confidence=0.95,
                             raw_text=f"{concept.split(':')[-1]} (sum over affiliation)")
         return Fact()
 
-    def _duration_class_sum(self, concept: str, target_months: int) -> float | None:
+    def _duration_class_sum(self, concept: str, target_months: int,
+                            tolerance: int | None = DURATION_TOLERANCE_MONTHS) -> float | None:
         """Sum a duration concept across StatementClassOfStock members for the primary period.
         Capital share activity (shares/value issued, repurchased) is tagged PER SHARE CLASS with
         no undimensioned total for most filers (e.g. Apollo). Mirrors _duration_affiliation_sum:
@@ -582,29 +611,36 @@ class FactSet:
         if rows.empty:
             return None
         rows["_md"] = (rows["_m"] - target_months).abs()
+        if tolerance is not None:
+            rows = rows[rows["_md"] <= tolerance]
+            if rows.empty:
+                return None
         rows = rows[rows["_md"] == rows["_md"].min()]              # the primary-period window
         rows = rows.drop_duplicates(subset=[SHARE_CLASS_AXIS])    # one row per share class
         return float(rows["numeric_value"].sum())
 
-    def duration_class_scalar(self, concepts: list[str], target_months: int) -> Fact:
+    def duration_class_scalar(self, concepts: list[str], target_months: int,
+                              tolerance: int | None = DURATION_TOLERANCE_MONTHS) -> Fact:
         """Duration value preferring the undimensioned total, else summed across share classes
         (capital share activity — see _duration_class_sum)."""
         for concept in concepts:
-            best = self._duration_best(concept, target_months)
+            best = self._duration_best(concept, target_months, tolerance)
             if best is not None:
                 return Fact(value=float(best["numeric_value"]), source=Source.XBRL,
                             confidence=0.96, raw_text=str(best.get("label", "")) or None)
-            summed = self._duration_class_sum(concept, target_months)
+            summed = self._duration_class_sum(concept, target_months, tolerance)
             if summed is not None:
                 return Fact(value=summed, source=Source.XBRL, confidence=0.93,
                             raw_text=f"{concept.split(':')[-1]} (sum over share classes)")
         return Fact()
 
-    def scalar_any(self, concepts: list[str], target_months: int) -> Fact:
+    def scalar_any(self, concepts: list[str], target_months: int,
+                   tolerance: int | None = DURATION_TOLERANCE_MONTHS) -> Fact:
         """Ratio/value fields that may be tagged as either instant or duration
         (e.g. asset coverage = instant; weighted-avg interest rate = duration)."""
         f = self.scalar(concepts)
-        return f if f.value is not None else self.duration_scalar(concepts, target_months)
+        return f if f.value is not None else self.duration_scalar(concepts, target_months,
+                                                                  tolerance)
 
     def duration_period_start(self, concepts: list[str], target_months: int) -> str | None:
         for concept in concepts:
@@ -917,10 +953,11 @@ def extract_filing(company, filing, cik: str, form: str) -> FilingExtraction:
     # Expense breakdown (§11, Theme 5) — duration facts decomposing total_expenses.
     for field, concepts in EXPENSE_CONCEPTS.items():
         setattr(fees, field, facts.duration_scalar(concepts, target_months))
-    # Statement of cash flows (§5b) — duration facts for the primary period.
+    # Statement of cash flows (§5b) — YTD in a 10-Q by GAAP, so no strict period gate.
     cash_flow = CashFlowStatement()
     for field, concepts in CASH_FLOW_CONCEPTS.items():
-        setattr(cash_flow, field, facts.duration_scalar(concepts, target_months))
+        setattr(cash_flow, field,
+                facts.duration_scalar(concepts, target_months, DURATION_TOLERANCE_ANY))
     period_start = facts.duration_period_start(
         INCOME_CONCEPTS["total_investment_income"] + ["us-gaap:NetInvestmentIncome"],
         target_months,
@@ -937,21 +974,27 @@ def extract_filing(company, filing, cik: str, form: str) -> FilingExtraction:
         setattr(tax_basis, field, facts.scalar(concepts))
 
     # Financial highlights (§7) + distributions & leverage (§8) + distributions (§5).
-    # These ratios may be tagged instant or duration -> scalar_any.
+    # These ratios may be tagged instant or duration -> scalar_any. Descriptive ratios,
+    # never summed across periods, so a YTD window is a label not an error -> no gate.
     highlights = FinancialHighlights()
     for field, concepts in HIGHLIGHTS_CONCEPTS.items():
-        setattr(highlights, field, facts.scalar_any(concepts, target_months))
+        setattr(highlights, field,
+                facts.scalar_any(concepts, target_months, DURATION_TOLERANCE_ANY))
     dist_lev = DistributionsLeverage()
     for field, concepts in DIST_LEVERAGE_CONCEPTS.items():
-        setattr(dist_lev, field, facts.scalar_any(concepts, target_months))
+        setattr(dist_lev, field,
+                facts.scalar_any(concepts, target_months, DURATION_TOLERANCE_ANY))
     # Return of capital ($ tax character of distributions, §8) — duration; feeds return_of_capital_pct.
     dist_lev.return_of_capital_distribution = facts.duration_scalar(ROC_CONCEPTS, target_months)
     changes = StatementOfChanges()
+    # Statement of changes in net assets (§5) — also YTD in a 10-Q, so no strict gate.
     for field, concepts in CHANGES_CONCEPTS.items():
-        setattr(changes, field, facts.scalar_any(concepts, target_months))
+        setattr(changes, field,
+                facts.scalar_any(concepts, target_months, DURATION_TOLERANCE_ANY))
     # Capital share activity (§5 detail) — per-share-class duration facts, summed across classes.
     for field, concepts in SHARE_ACTIVITY_CONCEPTS.items():
-        setattr(changes, field, facts.duration_class_scalar(concepts, target_months))
+        setattr(changes, field,
+                facts.duration_class_scalar(concepts, target_months, DURATION_TOLERANCE_ANY))
     # Net-asset balances for the C6 roll-forward (soft / flag-and-keep). Ending = current net
     # assets; beginning = equity at the instant before period_start (the prior period end).
     # Captured for the spreadsheet regardless of whether the roll-forward identity reconciles.

@@ -156,8 +156,9 @@ def run(max_funds=None, max_filings=None, since_year=SINCE_YEAR) -> None:
                             stats["review"] += 1
                             with open(REVIEW_INDEX, "a", encoding="utf-8") as fh:
                                 fh.write(f"{out.name}: {'; '.join(e.review_flags)}\n")
+                        # flush: stdout is block-buffered when piped to a log file.
                         print(f"  [{form}] {name[:32]:32s} {rd}  "
-                              f"status={e.validation_status}")
+                              f"status={e.validation_status}", flush=True)
                         break
                     except Exception as ex:
                         msg = repr(ex)
