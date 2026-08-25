@@ -31,6 +31,9 @@ UNIVERSE_FILE = PROJECT_ROOT / "data" / "fund_universe.csv"
 # Similarity threshold (0–100) for name matching.
 # 78 catches most name format differences while rejecting clearly different funds.
 FUZZY_THRESHOLD = 78
+# Below this a match is still accepted but printed, because Morningstar names carry
+# share-class suffixes the universe does not and a weak hit is often a sibling fund.
+REVIEW_BELOW = 90
 
 API_PAUSE_SECONDS = 0.3   # polite rate limit for EDGAR calls
 
@@ -54,6 +57,32 @@ def normalize(name: str) -> str:
     name = re.sub(r"[^a-z0-9 ]", " ", name)   # punctuation → space
     name = re.sub(r"\s+", " ", name).strip()
     return name
+
+
+# Tokens that distinguish one vehicle in a family from another (Fund II vs Fund III).
+SERIES_RE = re.compile(r"\b(i{1,3}|iv|vi{0,3}|ix|x|\d+)\b", re.IGNORECASE)
+
+
+def same_series(a: str, b: str) -> bool:
+    """Reject matches whose ordinal/series tokens differ — those are sibling funds.
+
+    token_sort_ratio alone scores "SL Investment Fund II" against "SL Investment Corp"
+    well above threshold, which would fold a distinct registrant into an existing row.
+    """
+    def tokens(s):
+        return frozenset(m.group(0).lower() for m in SERIES_RE.finditer(s))
+    return tokens(a) == tokens(b)
+
+
+def best_name_match(norm_name: str, choices: list):
+    """Highest-scoring candidate at or above threshold that passes the series guard."""
+    for cand, score, _ in process.extract(norm_name, choices,
+                                          scorer=fuzz.token_sort_ratio, limit=5):
+        if score < FUZZY_THRESHOLD:
+            return None
+        if same_series(norm_name, cand):
+            return cand, score
+    return None
 
 
 def clean_cik(raw) -> str | None:
@@ -165,26 +194,31 @@ def pass2_name_match(mstar: pd.DataFrame, universe: pd.DataFrame,
     matched_count = 0
     new_funds = []
     unmatched_names = []
+    weak_matches = []
 
     for _, row in mstar_no_cik.iterrows():
         legal_name = row["Fund Legal Name"]
         norm_name = normalize(legal_name)
 
-        result = process.extractOne(
-            norm_name,
-            universe_norm_keys,
-            scorer=fuzz.token_sort_ratio,
-        )
+        result = best_name_match(norm_name, universe_norm_keys)
 
-        if result and result[1] >= FUZZY_THRESHOLD:
+        if result:
             matched_count += 1
+            if result[1] < REVIEW_BELOW:
+                weak_matches.append((legal_name, result[1], result[0]))
             # Already in universe — nothing to add
         else:
-            best_score = result[1] if result else 0
-            best_match = result[0] if result else "—"
+            fallback = process.extractOne(norm_name, universe_norm_keys,
+                                          scorer=fuzz.token_sort_ratio)
+            best_score = fallback[1] if fallback else 0
+            best_match = fallback[0] if fallback else "—"
             unmatched_names.append((legal_name, best_score, best_match, row))
 
     print(f"  Matched to existing universe (by name): {matched_count}")
+    if weak_matches:
+        print(f"  Weak matches accepted (score < {REVIEW_BELOW}) - SPOT-CHECK THESE:")
+        for legal_name, score, cand in weak_matches:
+            print(f"    {legal_name[:52]:<52} {score:.0f}%  -> {cand}")
     print(f"  Not matched (will be added with no CIK): {len(unmatched_names)}")
 
     for legal_name, score, best_match, row in unmatched_names:
