@@ -14,14 +14,25 @@ Thumbs.db
 data/extracted/
 data/holdings/
 data/review_queue/
+# Before/after corpora kept while validating an extractor change; safe to delete
+data/extracted.*/
 # Assembled spreadsheet output (regenerable via src/output/build_spreadsheet.py)
 data/dataset/
 # Per-run console logs (tee'd from run_extraction.py)
 data/_run_*.log
+data/*_run.log
+data/extraction_run*.log
+# Timestamped safety copies written by backfill_bdc_ciks.py --apply
+data/fund_universe.backup-*.csv
 
 # Per-machine download progress (last_checked per fund). Local, NOT shared across
 # machines on purpose — see src/downloader/download_state.py for why.
 data/download_state.csv
+
+# Vendor PIK export. Licensed Morningstar data, unlike the identifier-only Mstar
+# workbooks tracked above — must not be published. Supply it locally to run
+# src/analysis/pik_reconcile.py.
+payment in kind.xlsx
 
 # Claude Code persistent memory (local only)
 memory/
