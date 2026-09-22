@@ -26,6 +26,8 @@ dependencies = [
     "lxml==6.1.1",            # HTML parsing for ncsr_sections.py
     "beautifulsoup4==4.14.3", # HTML cleanup helpers
     "truststore==0.10.4",     # corporate-SSL fix for httpx (Windows cert store)
+    "awswrangler>=3.17.1",
+    "boto3>=1.43.95",
 ]
 
 [tool.uv]

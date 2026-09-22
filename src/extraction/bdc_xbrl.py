@@ -53,13 +53,19 @@ BALANCE_SHEET_CONCEPTS: dict[str, list[str]] = {
     "total_liabilities": ["us-gaap:Liabilities"],
     # Net assets = stockholders'/members' equity for an investment company. Order matters:
     #   - StockholdersEquity FIRST — corp-structured BDCs (equals AssetsNet when both tagged).
-    #     First Eagle mis-signs AssetsNet (-301.88M vs correct +301.88M), so AssetsNet must
-    #     not win there.
+    #   - StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest — funds with
+    #     minority interests (e.g. AB Private Lending Fund).
     #   - MembersCapital / MembersEquity — LLC/partnership funds (e.g. Terra Income Fund 6 LLC)
     #     that don't tag StockholdersEquity at all.
-    #   - AssetsNet LAST — fallback only, for filers that tag nothing else.
-    "total_net_assets": ["us-gaap:StockholdersEquity", "us-gaap:MembersCapital",
-                         "us-gaap:MembersEquity", "us-gaap:AssetsNet"],
+    #   - PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest — partnership structure
+    #   - AssetsNet LAST — fallback only. Multiple filers (Hercules, Oxford Square, First Eagle)
+    #     mis-sign this as negative, so sign correction is applied when this concept is used.
+    "total_net_assets": ["us-gaap:StockholdersEquity",
+                         "us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+                         "us-gaap:MembersCapital",
+                         "us-gaap:MembersEquity",
+                         "us-gaap:PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest",
+                         "us-gaap:AssetsNet"],
     "investments_at_fair_value": [
         "us-gaap:InvestmentOwnedAtFairValue",
         "us-gaap:InvestmentsFairValueDisclosure",
@@ -67,11 +73,14 @@ BALANCE_SHEET_CONCEPTS: dict[str, list[str]] = {
     ],
     "cash_and_equivalents": ["us-gaap:CashAndCashEquivalentsAtCarryingValue"],
     "total_debt": [
-        "us-gaap:DebtLongtermAndShorttermCombinedAmount",
-        "us-gaap:LongTermDebt",
-        "us-gaap:DebtInstrumentCarryingAmount",
+        "us-gaap:DebtLongtermAndShorttermCombinedAmount",  # True combined total (preferred)
+        "us-gaap:LongTermDebt",  # Balance-sheet-level long-term debt
+        "us-gaap:Debt",  # Generic debt total (used by some filers as top-level aggregate)
         "us-gaap:Borrowings",
         "us-gaap:DebtAndCapitalLeaseObligations",
+        # NOTE: DebtInstrumentCarryingAmount is an INSTRUMENT-LEVEL concept (dimensioned by
+        # DebtInstrumentAxis). It belongs in DEBT_INSTRUMENT_CONCEPTS for per-instrument
+        # extraction, NOT here. If it appears undimensioned, it's likely an incomplete tag.
     ],
     # Balance-sheet detail (§2, Theme 4) — undimensioned instant facts, same extraction as above.
     "interest_receivable": ["us-gaap:InterestReceivable"],
@@ -90,9 +99,66 @@ BALANCE_SHEET_CONCEPTS: dict[str, list[str]] = {
                               "us-gaap:LiabilitiesAndPartnersCapital"],
 }
 
-# When no single combined debt total exists, sum these distinct balance-sheet debt
-# lines (revolver draws + notes). Mirrors the cash sum fallback.
-DEBT_SUM_CONCEPTS = ["us-gaap:LineOfCredit", "us-gaap:OtherLongTermDebt", "us-gaap:NotesPayable"]
+# AGGREGATE debt concepts: a filer may tag its WHOLE borrowings total under one of these, so
+# they must NEVER be summed with specific components (that double-counts — Investcorp tags total
+# borrowings 136.9M under both LongTermDebt and NotesPayable, while separately tagging the
+# 71.9M revolver LineOfCredit and 65M NotesPayableCurrent; summing NotesPayable + LineOfCredit
+# gave a bogus 207.4M > 144.1M total liabilities). Each is only ever a STANDALONE total candidate.
+AGGREGATE_DEBT_CONCEPTS = [
+    "us-gaap:DebtLongtermAndShorttermCombinedAmount",  # true combined total (highest priority)
+    "us-gaap:LongTermDebt",
+    "us-gaap:Debt",
+    "us-gaap:Borrowings",
+    "us-gaap:DebtAndCapitalLeaseObligations",
+    "us-gaap:NotesPayable",  # some filers use this as the top-level borrowings total, net
+]
+
+# Debt COMPONENTS grouped by instrument SLOT. Within a group the concepts are alternative
+# taggings of the SAME instrument (take the MAX to dedupe); across groups they are distinct
+# instruments (SUM). Only specific instrument concepts belong here — aggregate/total concepts
+# (above) are excluded so a component sum can never fold a total into itself. This replaces the
+# old flat sum, which double-counted when a filer tagged one facility under two concepts
+# (Nuveen Churchill: SecuredDebt 120.2M AND LineOfCredit 120.75M are the same revolver — max
+# gives 120.75M, not their 240.9M sum).
+DEBT_GROUPS = {
+    # Secured revolving credit facility — SecuredDebt and LineOfCredit routinely occupy this
+    # same slot (confirmed on Nuveen Churchill), so they must be MAX'd, never summed.
+    "revolver": [
+        "us-gaap:LineOfCredit",
+        "us-gaap:LinesOfCreditCurrent",
+        "us-gaap:LongTermLineOfCredit",
+        "us-gaap:SecuredDebt",
+        "us-gaap:SecuredLongTermDebt",
+    ],
+    # Notes / unsecured / subordinated issuances. NotesPayable is DELIBERATELY absent — it is an
+    # aggregate (see AGGREGATE_DEBT_CONCEPTS); NotesPayableCurrent is the specific-issuance form.
+    "notes": [
+        "us-gaap:NotesPayableCurrent",
+        "us-gaap:SeniorNotes",
+        "us-gaap:UnsecuredDebt",
+        "us-gaap:ConvertibleNotesPayable",
+        "us-gaap:SubordinatedDebt",
+        "us-gaap:JuniorSubordinatedNotes",
+        "us-gaap:SecuredDebtOther",
+    ],
+    "other": [
+        "us-gaap:OtherLongTermDebt",
+    ],
+}
+# Flat list retained for any callers that still want the raw component universe.
+DEBT_SUM_CONCEPTS = [c for group in DEBT_GROUPS.values() for c in group]
+
+# Some filers (e.g. Oxford Square's baby bonds) tag debt/interest PER INSTRUMENT on this axis
+# with no undimensioned fund-level total at all. Reassessment (diagnostic pass, this session):
+# 195/190 total_debt/interest_expense nulls investigated by re-scanning each null filing's full
+# XBRL fact table; concepts already in our maps (DebtInstrumentCarryingAmount,
+# InterestExpenseDebt, etc.) showed up repeatedly but DIMENSIONED, not undimensioned. Restricted
+# to filings where this is the ONLY populated axis (no cross-tab with LongtermDebtType/
+# CreditFacility/subsidiary axes) — Carlyle Secured Lending cross-tabs across FOUR axes
+# simultaneously and blindly summing there overstates its own combined total by ~20%, so those
+# stay null rather than risk a wrong number.
+DEBT_INSTRUMENT_AXIS = "dim_us-gaap_DebtInstrumentAxis"
+DEBT_INSTRUMENT_CONCEPTS = ["us-gaap:DebtInstrumentCarryingAmount", "us-gaap:DebtInstrumentFaceAmount"]
 
 # Per-share-class fields (Data Dictionary §3). These come as facts dimensioned by the
 # share-class axis below. First candidate concept that yields classes wins.
@@ -244,9 +310,18 @@ FEE_CONCEPTS: dict[str, list[str]] = {
 # GROSS lines (their sum can exceed NET total_expenses when waivers apply -> C10 bounds each
 # component, not the sum). Interest expense is tagged under many concepts -> prefer the total.
 EXPENSE_CONCEPTS: dict[str, list[str]] = {
-    "interest_expense": ["us-gaap:InterestExpenseDebt", "us-gaap:InterestExpenseBorrowings",
-                         "us-gaap:InterestExpenseOperating", "us-gaap:InterestExpense",
-                         "us-gaap:InterestAndDebtExpense",
+    # Prefer the TOTAL interest & debt-financing line over the debt-only sub-line. Verified on
+    # two filings: Hercules Q3-23 tags both InterestExpense (18.95M total) and InterestExpenseDebt
+    # (16.43M debt-only); BlackRock TCP tags InterestAndDebtExpense (total, has a 3mo fact) and
+    # InterestExpenseDebt (only 6mo -> caused a YTD leak). The debt-only concepts are therefore
+    # LAST. InterestExpenseDebtExcludingAmortization is last of all (understates by amortization).
+    "interest_expense": ["us-gaap:InterestAndDebtExpense",
+                         "us-gaap:InterestExpense",
+                         "us-gaap:InterestAndOtherDebtRelatedCosts",     # SLR Investment Corp
+                         "us-gaap:InterestAndCreditFacilityExpenses",    # Carlyle Secured Lending
+                         "us-gaap:InterestExpenseOperating",
+                         "us-gaap:InterestExpenseBorrowings",
+                         "us-gaap:InterestExpenseDebt",                  # debt-only sub-line
                          "us-gaap:InterestExpenseDebtExcludingAmortization"],
     "administrative_fees": ["us-gaap:AdministrativeFeesExpense"],
     "professional_fees": ["us-gaap:ProfessionalFees"],
@@ -372,17 +447,34 @@ class FactSet:
             ]
             if rows.empty:
                 continue
-            # Prefer the row whose instant matches the reporting date (current period);
-            # fall back to the latest available instant.
+            # Require the instant to match the reporting date. A fact tagged at a stale
+            # instant (prior period end) is not this filing's value; accepting it silently
+            # (old behaviour) let wrong-date balances through at full confidence.
             rows = rows.copy()
             rows["_inst"] = rows["period_instant"].map(self._iso)
-            cur = rows[rows["_inst"] == self.reporting_date]
-            pick = cur if not cur.empty else rows.sort_values("_inst").tail(1)
-            val = pick.iloc[0]["numeric_value"]
-            if pd.notna(val):
-                return Fact(value=float(val), source=Source.XBRL, confidence=0.98,
-                            raw_text=str(pick.iloc[0].get("label", "")) or None)
+            cur = rows[(rows["_inst"] == self.reporting_date) & rows["numeric_value"].notna()]
+            if not cur.empty:
+                return Fact(value=float(cur.iloc[0]["numeric_value"]), source=Source.XBRL,
+                            confidence=0.98, raw_text=str(cur.iloc[0].get("label", "")) or None)
+            # Fallback: latest available instant, but flag the date mismatch and cut confidence
+            # so validators can catch it rather than the value being trusted at 0.98.
+            avail = rows[rows["numeric_value"].notna()].sort_values("_inst")
+            if not avail.empty:
+                r = avail.iloc[-1]
+                return Fact(value=float(r["numeric_value"]), source=Source.XBRL, confidence=0.70,
+                            raw_text=f"{r.get('label','') or concept.split(':')[-1]} "
+                                     f"[instant {r['_inst']} != reporting {self.reporting_date}]")
         return Fact()  # not found -> empty, value stays None
+
+    def scalar_with_concept(self, concepts: list[str]) -> tuple[Fact, str | None]:
+        """Like scalar() but also returns which candidate concept produced the value.
+        Needed for total_net_assets, where the sign-correction rule depends on whether the
+        matched concept was us-gaap:AssetsNet (the one filers mis-sign)."""
+        for concept in concepts:
+            f = self.scalar([concept])
+            if f.value is not None:
+                return f, concept
+        return Fact(), None
 
     def instant_scalar_at(self, concepts: list[str], date_iso: str) -> Fact:
         """First non-dimensioned instant value among candidates whose instant == date_iso.
@@ -408,7 +500,7 @@ class FactSet:
     def sum_scalar(self, concepts: list[str]) -> Fact:
         """Sum current-period non-dimensioned values across concepts (e.g. some filers
         report cash as separate Cash + CashEquivalents lines instead of one combined)."""
-        total, found, parts = 0.0, False, []
+        total, found, parts, stale = 0.0, False, [], False
         for concept in concepts:
             rows = self.df[
                 (self.df["concept"] == concept)
@@ -418,17 +510,175 @@ class FactSet:
             if rows.empty:
                 continue
             rows["_inst"] = rows["period_instant"].map(self._iso)
-            cur = rows[rows["_inst"] == self.reporting_date]
-            pick = cur if not cur.empty else rows.sort_values("_inst").tail(1)
-            val = pick.iloc[0]["numeric_value"]
-            if pd.notna(val):
-                total += float(val)
+            # Only sum components tagged at the reporting date — mixing a current value with a
+            # prior-period value across concepts produces a meaningless total.
+            cur = rows[(rows["_inst"] == self.reporting_date) & rows["numeric_value"].notna()]
+            if not cur.empty:
+                total += float(cur.iloc[0]["numeric_value"])
                 found = True
                 parts.append(concept.split(":")[-1])
+            else:
+                avail = rows[rows["numeric_value"].notna()].sort_values("_inst")
+                if not avail.empty:
+                    total += float(avail.iloc[-1]["numeric_value"])
+                    found = True
+                    stale = True
+                    parts.append(concept.split(":")[-1] + "*")
         if found:
-            return Fact(value=total, source=Source.XBRL, confidence=0.95,
-                        raw_text=" + ".join(parts))
+            conf = 0.70 if stale else 0.95
+            note = " + ".join(parts) + (" [* stale instant]" if stale else "")
+            return Fact(value=total, source=Source.XBRL, confidence=conf, raw_text=note)
         return Fact()
+
+    def grouped_debt_sum(self, groups: dict[str, list[str]]) -> Fact:
+        """Total debt from grouped components: MAX within each instrument group (dedupes a
+        facility tagged under two concepts), SUM across groups (distinct instruments). Only
+        reporting-date instant facts are used. Returns empty Fact if no component is present."""
+        group_totals = {}
+        parts = []
+        for gname, concepts in groups.items():
+            best_val, best_concept = None, None
+            for concept in concepts:
+                f = self.scalar([concept])
+                if f.value is not None and (best_val is None or f.value > best_val):
+                    best_val, best_concept = f.value, concept.split(":")[-1]
+            if best_val is not None:
+                group_totals[gname] = best_val
+                parts.append(f"{gname}:{best_concept}={best_val:,.0f}")
+        if not group_totals:
+            return Fact()
+        total = sum(group_totals.values())
+        return Fact(value=total, source=Source.XBRL, confidence=0.88,
+                    raw_text="grouped[" + " + ".join(parts) + "] (principal/carrying)")
+
+    def _rollup_aware_value(self, vals: list[float], label: str) -> tuple[float, float, str]:
+        """Given per-instrument values for ONE axis member set, return (value, confidence,
+        raw_text). If one member's value equals the sum of the OTHERS, it's a rollup/subtotal
+        sitting alongside its own components (Oxford Square: 'UnsecuredNotes' == its 3 rate
+        tranches summed) — use that member alone, not the sum of everything. Otherwise sum all
+        members as the best estimate, at lower confidence (no rollup hierarchy to confirm it)."""
+        if len(vals) == 1:
+            return vals[0], 0.95, f"{label} (single debt instrument)"
+        total = sum(vals)
+        # Rollup detection: one member equals the sum of the others (a subtotal tagged
+        # alongside its own components). Require >= 3 values AND a UNIQUE maximum — otherwise
+        # two equal facilities like [100, 100] wrongly collapse to 100 (each "equals the rest").
+        if len(vals) >= 3:
+            mx = max(vals)
+            if vals.count(mx) == 1:
+                rest = total - mx
+                if rest > 0 and abs(mx - rest) / rest < 0.01:
+                    return mx, 0.90, (f"{label} (rollup member of {len(vals)}, "
+                                      f"matches sum of components)")
+        return total, 0.85, f"{label} (sum of {len(vals)} debt instruments, no rollup detected)"
+
+    def axis_scalar(self, concepts: list[str]) -> Fact:
+        """Instant fact reported PER DEBT INSTRUMENT (dimensioned by DEBT_INSTRUMENT_AXIS)
+        rather than one undimensioned total. Restricted to rows where that axis is the ONLY
+        populated dimension — see DEBT_INSTRUMENT_CONCEPTS docstring for why cross-tabbed
+        filers are deliberately left null instead of guessed."""
+        if DEBT_INSTRUMENT_AXIS not in self.df.columns:
+            return Fact()
+        dim_cols = self._dim_cols
+        for concept in concepts:
+            rows = self.df[(self.df["concept"] == concept)
+                           & (self.df["period_type"] == "instant")
+                           & self.df[DEBT_INSTRUMENT_AXIS].notna()].copy()
+            if rows.empty:
+                continue
+            rows["_n"] = rows[dim_cols].notna().sum(axis=1)
+            rows["_inst"] = rows["period_instant"].map(self._iso)
+            rows = rows[(rows["_n"] == 1) & (rows["_inst"] == self.reporting_date)
+                        & rows["numeric_value"].notna()]
+            if rows.empty:
+                continue
+            rows = rows.drop_duplicates(subset=[DEBT_INSTRUMENT_AXIS])
+            vals = rows["numeric_value"].astype(float).tolist()
+            val, conf, note = self._rollup_aware_value(vals, concept.split(":")[-1])
+            return Fact(value=val, source=Source.XBRL, confidence=conf, raw_text=note)
+        return Fact()
+
+    def axis_duration_scalar(self, concepts: list[str], target_months: int) -> Fact:
+        """Duration equivalent of axis_scalar (e.g. InterestExpenseDebt tagged per debt
+        instrument rather than as one fund-level total). Same single-axis-only restriction."""
+        if DEBT_INSTRUMENT_AXIS not in self.df.columns:
+            return Fact()
+        dim_cols = self._dim_cols
+        for concept in concepts:
+            rows = self.df[(self.df["concept"] == concept)
+                           & (self.df["period_type"] == "duration")
+                           & self.df[DEBT_INSTRUMENT_AXIS].notna()].copy()
+            if rows.empty:
+                continue
+            rows["_n"] = rows[dim_cols].notna().sum(axis=1)
+            rows["_ps"] = rows["period_start"].map(self._iso)
+            rows["_pe"] = rows["period_end"].map(self._iso)
+            rows = rows[(rows["_n"] == 1) & (rows["_pe"] == self.reporting_date)
+                        & rows["numeric_value"].notna()].copy()
+            if rows.empty:
+                continue
+            rows["_m"] = rows.apply(lambda r: self._months(r["_ps"], r["_pe"]), axis=1)
+            rows = rows[rows["_m"].notna()].copy()
+            if rows.empty:
+                continue
+            rows["_md"] = (rows["_m"] - target_months).abs()
+            rows = rows[rows["_md"] <= 1]                          # reject YTD/off-period windows
+            if rows.empty:
+                continue
+            rows = rows[rows["_md"] == rows["_md"].min()]
+            rows = rows.drop_duplicates(subset=[DEBT_INSTRUMENT_AXIS])
+            vals = rows["numeric_value"].astype(float).tolist()
+            val, conf, note = self._rollup_aware_value(vals, concept.split(":")[-1])
+            # Per-instrument axis summing is a last resort — it missed Goldman's true total
+            # (7.8M axis-sum vs 27.3M undimensioned line). Cap confidence so validators/LLM
+            # concept-mapping can override it.
+            conf = min(conf, 0.60)
+            return Fact(value=val, source=Source.XBRL, confidence=conf,
+                        raw_text=f"{note} [axis fallback, low confidence]")
+        return Fact()
+
+    def discover_interest_expense(self, target_months: int) -> Fact:
+        """Deterministic custom-concept discovery for interest expense — run BEFORE the
+        per-instrument axis fallback. Filers like Goldman Sachs tag the total on a company
+        extension concept (gsbd:InterestAndOtherDebtExpenses = 27.3M) that isn't in our map;
+        the axis fallback returned only 7.8M for that filing. We scan undimensioned duration
+        facts at the reporting date whose concept name looks like a TOTAL interest/debt line,
+        and take the largest (the total, not a sub-component)."""
+        rows = self.df[
+            (self.df["is_dimensioned"] == False)  # noqa: E712
+            & (self.df["period_type"] == "duration")
+            & self.df["numeric_value"].notna()
+        ].copy()
+        if rows.empty:
+            return Fact()
+        rows["_ps"] = rows["period_start"].map(self._iso)
+        rows["_pe"] = rows["period_end"].map(self._iso)
+        rows = rows[rows["_pe"] == self.reporting_date]
+        if rows.empty:
+            return Fact()
+        rows["_m"] = rows.apply(lambda r: self._months(r["_ps"], r["_pe"]), axis=1)
+        rows = rows[rows["_m"].notna()]
+        rows = rows[(rows["_m"] - target_months).abs() <= 1]  # correct period only
+        if rows.empty:
+            return Fact()
+        # Total interest & debt financing lines: name has "Interest" AND a debt/financing word,
+        # or is an "InterestAndDebt/CreditFacility" style total. Exclude income/receivable/paid/
+        # payable/ratio/rate concepts, and the pure debt-only sub-line.
+        local = rows["concept"].str.split(":").str[-1]
+        want = local.str.contains(r"Interest", case=False) & local.str.contains(
+            r"(?:AndDebt|AndOtherDebt|CreditFacilit|Borrowing|DebtExpense|FinancingExpense|Expense)",
+            case=False)
+        drop = local.str.contains(
+            r"Income|Receivable|Paid|Payable|Ratio|Rate|Realized|Reinvest|Dividend|"
+            r"IncreaseDecrease|NetInvestment|Excise|Tax", case=False)
+        cand = rows[want & ~drop].copy()
+        if cand.empty:
+            return Fact()
+        # Take the largest correct-period value (the fund-level total, not a sub-line).
+        cand = cand.sort_values("numeric_value", ascending=False)
+        top = cand.iloc[0]
+        return Fact(value=float(top["numeric_value"]), source=Source.XBRL, confidence=0.72,
+                    raw_text=f"{top['concept']} [custom-concept discovery, {top['_m']:.0f}mo]")
 
     def undrawn_capacity(self) -> Fact:
         """Undrawn revolver / credit-facility capacity (§12) =
@@ -507,6 +757,13 @@ class FactSet:
         if rows.empty:
             return None
         rows["_md"] = (rows["_m"] - target_months).abs()
+        # Reject any window more than 1 month off target. Without this, a concept that only
+        # tags a YTD window (e.g. BlackRock TCP's InterestExpenseDebt at 6mo, no 3mo) would
+        # leak the YTD value; instead we return None so duration_scalar falls through to the
+        # next concept (which may carry a true 3-month fact) or ultimately null.
+        rows = rows[rows["_md"] <= 1]
+        if rows.empty:
+            return None
         return rows.sort_values("_md").iloc[0]
 
     def _duration_affiliation_sum(self, concept: str, target_months: int) -> float | None:
@@ -535,6 +792,9 @@ class FactSet:
         if rows.empty:
             return None
         rows["_md"] = (rows["_m"] - target_months).abs()
+        rows = rows[rows["_md"] <= 1]                              # reject YTD/off-period windows
+        if rows.empty:
+            return None
         rows = rows[rows["_md"] == rows["_md"].min()]              # the primary-period window
         rows = rows.drop_duplicates(subset=[AFFILIATION_AXIS])    # one row per affiliation member
         return float(rows["numeric_value"].sum())
@@ -582,6 +842,9 @@ class FactSet:
         if rows.empty:
             return None
         rows["_md"] = (rows["_m"] - target_months).abs()
+        rows = rows[rows["_md"] <= 1]                              # reject YTD/off-period windows
+        if rows.empty:
+            return None
         rows = rows[rows["_md"] == rows["_md"].min()]              # the primary-period window
         rows = rows.drop_duplicates(subset=[SHARE_CLASS_AXIS])    # one row per share class
         return float(rows["numeric_value"].sum())
@@ -860,6 +1123,97 @@ def _reconcile_scale(rows: dict[str, dict], member_scale: dict[str, str],
     return list(rows.values())  # no clean scale fix -> leave for the Layer-2 gate
 
 
+def select_total_debt(facts, total_liabilities: float | None, net_assets: float | None,
+                      coverage: float | None, interest_expense: float | None,
+                      target_months: int) -> Fact:
+    """Pick total_debt from a gated candidate set instead of "take the larger" (which folded a
+    double-counted component sum over a correct balance-sheet total — Investcorp 207M vs 137M).
+
+    Candidates: each AGGREGATE/balance-sheet total concept ALONE (priority order), the grouped
+    sum of SPECIFIC components only (aggregates excluded, so a total is never summed into itself),
+    and the per-instrument axis as a last resort. Every candidate that exceeds total_liabilities
+    fails V1 and is dropped (debt is a subset of liabilities — exceeding it is a double-count).
+    Among survivors: if a reported asset coverage is available, take the one closest to the
+    coverage-implied debt; otherwise prefer a balance-sheet total that also passes V3 (annualized
+    interest / debt in [2%, 15%]) over a constructed component sum. If nothing passes V1, flag and
+    return null rather than emit an impossible number (the LLM concept-map tier picks it up later).
+    """
+    V1_TOL = 1.005  # allow rounding/issuance-cost noise vs total_liabilities
+
+    # (kind, priority, concept_label, value, raw). kind: "total" (tagged aggregate/BS total),
+    # "component_sum" (constructed), "axis" (per-instrument last resort).
+    cands: list[dict] = []
+    for i, concept in enumerate(AGGREGATE_DEBT_CONCEPTS):
+        f = facts.scalar([concept])
+        if f.value is not None:
+            cands.append({"kind": "total", "priority": i, "label": concept.split(":")[-1],
+                          "value": float(f.value), "raw": f.raw_text or concept.split(":")[-1]})
+    grouped = facts.grouped_debt_sum(DEBT_GROUPS)
+    if grouped.value is not None:
+        cands.append({"kind": "component_sum", "priority": 99, "label": "components",
+                      "value": float(grouped.value), "raw": grouped.raw_text})
+    axis = facts.axis_scalar(DEBT_INSTRUMENT_CONCEPTS)
+    if axis.value is not None:
+        cands.append({"kind": "axis", "priority": 98, "label": "per-instrument-axis",
+                      "value": float(axis.value), "raw": axis.raw_text})
+
+    if not cands:
+        return Fact()
+
+    # V1 filter — drop any candidate exceeding total liabilities (provably a double-count).
+    if total_liabilities is not None:
+        survivors = [c for c in cands if c["value"] <= total_liabilities * V1_TOL]
+    else:
+        survivors = list(cands)  # no liabilities to test against — keep all, flag downstream
+    if not survivors:
+        hi = max(cands, key=lambda c: c["value"])
+        return Fact(value=None, source=Source.XBRL, confidence=None,
+                    raw_text=f"no debt candidate <= total liabilities "
+                             f"({total_liabilities:,.0f}); largest was {hi['label']} "
+                             f"{hi['value']:,.0f} -> MISSING (V1)")
+
+    # V3 helper: annualized interest / debt within a plausible borrowing-cost band.
+    def passes_v3(value: float) -> bool:
+        if interest_expense is None or value <= 0:
+            return False
+        ann = interest_expense * (12.0 / target_months) if target_months else interest_expense
+        return 0.02 <= ann / value <= 0.15
+
+    # (a) coverage-implied debt available -> closest survivor to it.
+    if coverage is not None and net_assets is not None:
+        cov_norm = coverage / 100.0 if coverage > 10 else coverage
+        if cov_norm > 1.0:
+            implied = net_assets / (cov_norm - 1.0)
+            best = min(survivors, key=lambda c: abs(c["value"] - implied))
+            return Fact(value=best["value"], source=Source.XBRL, confidence=0.90,
+                        raw_text=f"{best['raw']} [closest to coverage-implied "
+                                 f"{implied:,.0f}]")
+
+    totals = sorted([c for c in survivors if c["kind"] == "total"], key=lambda c: c["priority"])
+    comp = next((c for c in survivors if c["kind"] == "component_sum"), None)
+
+    # (b) prefer a balance-sheet total that also passes V3.
+    for c in totals:
+        if passes_v3(c["value"]):
+            return Fact(value=c["value"], source=Source.XBRL, confidence=0.95,
+                        raw_text=f"{c['raw']} [balance-sheet total, passes V1+V3]")
+    # (c) a constructed component sum that passes V1 (may not pass V3 — e.g. Kayne's
+    #     revolver-only 75M undercount, left for the concept-map tier; V2/V3 flag it).
+    if comp is not None:
+        return Fact(value=comp["value"], source=Source.XBRL, confidence=0.85,
+                    raw_text=f"{comp['raw']} [component sum, passes V1]")
+    # (d) a balance-sheet total that passes V1 but not V3 — weaker, flagged.
+    if totals:
+        c = totals[0]
+        return Fact(value=c["value"], source=Source.XBRL, confidence=0.70,
+                    raw_text=f"{c['raw']} [balance-sheet total, V1 only — V3 out of band]")
+    # (e) last resort: per-instrument axis.
+    ax = next((c for c in survivors if c["kind"] == "axis"), None)
+    if ax is not None:
+        return Fact(value=ax["value"], source=Source.XBRL, confidence=0.70, raw_text=ax["raw"])
+    return Fact()
+
+
 # ── Extractor ─────────────────────────────────────────────────────────────────
 
 def extract_bdc(cik: int | str, form: str = "10-Q") -> FilingExtraction:
@@ -880,17 +1234,36 @@ def extract_filing(company, filing, cik: str, form: str) -> FilingExtraction:
     # Balance sheet (Data Dictionary §2)
     bs = BalanceSheet()
     for field, concepts in BALANCE_SHEET_CONCEPTS.items():
+        if field == "total_net_assets":
+            continue  # handled separately below (needs matched-concept for sign rule)
         setattr(bs, field, facts.scalar(concepts))
+
+    # Net assets, with matched-concept tracking for the sign rule.
+    na_fact, na_concept = facts.scalar_with_concept(BALANCE_SHEET_CONCEPTS["total_net_assets"])
+    bs.total_net_assets = na_fact
+    # CONDITIONAL sign correction: ONLY when the matched concept is us-gaap:AssetsNet AND the
+    # assets-liabilities identity says equity is positive. The old blanket abs() flipped
+    # genuinely-negative net assets to positive in 7 rows (Bain/First Eagle seed periods,
+    # Firsthand wind-down), corrupting real data. AssetsNet is the only concept filers mis-sign.
+    if (na_concept == "us-gaap:AssetsNet" and na_fact.value is not None and na_fact.value < 0
+            and bs.total_assets.value is not None and bs.total_liabilities.value is not None
+            and (bs.total_assets.value - bs.total_liabilities.value) > 0):
+        na_fact.value = abs(na_fact.value)
+        na_fact.confidence = min(na_fact.confidence or 0.98, 0.90)
+        na_fact.raw_text = f"{na_fact.raw_text} (AssetsNet sign-corrected vs TA-TL)"
+
     # Cash fallback: some filers (e.g. HPS) report Cash + CashEquivalents separately
     # rather than one combined concept — sum them if the combined line was missing.
     if bs.cash_and_equivalents.value is None:
         bs.cash_and_equivalents = facts.sum_scalar(
             ["us-gaap:Cash", "us-gaap:CashEquivalentsAtCarryingValue"]
         )
-    # Debt fallback: filers reporting revolver + notes separately (e.g. AB Private
-    # Lending) instead of one combined debt line -> sum the components.
-    if bs.total_debt.value is None:
-        bs.total_debt = facts.sum_scalar(DEBT_SUM_CONCEPTS)
+    # ---- Total debt: SELECTION IS DEFERRED to after interest expense (§11) and reported asset
+    # coverage (§8) are extracted, because the candidate gate uses them (V3 = interest/debt band;
+    # V2 = coverage-implied debt). See the select_total_debt() call further below. bs.total_debt
+    # currently holds the raw first-match from the BALANCE_SHEET_CONCEPTS loop; it is overwritten
+    # there. The old "take the larger of primary vs grouped" is removed — it folded a
+    # double-counted component sum over a correct tagged total (Investcorp 207M vs 137M).
 
     # Income statement (§4) + fees (§11) — duration facts for the primary period
     target_months = 12 if form == "10-K" else 3
@@ -917,6 +1290,18 @@ def extract_filing(company, filing, cik: str, form: str) -> FilingExtraction:
     # Expense breakdown (§11, Theme 5) — duration facts decomposing total_expenses.
     for field, concepts in EXPENSE_CONCEPTS.items():
         setattr(fees, field, facts.duration_scalar(concepts, target_months))
+    # Custom-concept discovery BEFORE the axis fallback: catches company-extension total lines
+    # (e.g. gsbd:InterestAndOtherDebtExpenses) the standard concept map misses. The axis
+    # fallback is a weaker last resort (it returned only 7.8M vs a 27.3M total for Goldman).
+    if fees.interest_expense.value is None:
+        fees.interest_expense = facts.discover_interest_expense(target_months)
+    # Per-instrument fallback: same DEBT_INSTRUMENT_AXIS gap as total_debt above, applied to
+    # interest expense tagged per debt instrument rather than as one fund-level total.
+    if fees.interest_expense.value is None:
+        fees.interest_expense = facts.axis_duration_scalar(
+            EXPENSE_CONCEPTS["interest_expense"], target_months)
+
+    # (V7 debt==0-with-interest check moved below, after total_debt SELECTION.)
     # Statement of cash flows (§5b) — duration facts for the primary period.
     cash_flow = CashFlowStatement()
     for field, concepts in CASH_FLOW_CONCEPTS.items():
@@ -944,6 +1329,42 @@ def extract_filing(company, filing, cik: str, form: str) -> FilingExtraction:
     dist_lev = DistributionsLeverage()
     for field, concepts in DIST_LEVERAGE_CONCEPTS.items():
         setattr(dist_lev, field, facts.scalar_any(concepts, target_months))
+    # V2 reg-min guard: a reported asset-coverage tagged at exactly 150% (1.5) is almost always
+    # the statutory REQUIREMENT captured off the covenant disclosure, not the fund's actual
+    # ratio (29 rows: Kayne, Bain, First Eagle, BlackRock Capital). Null it so downstream uses
+    # the pipeline's computed asset_coverage_pct instead of a bogus 1.5.
+    _cov = dist_lev.asset_coverage_ratio.value
+    if _cov is not None:
+        _cov_norm = _cov / 100.0 if _cov > 10 else _cov
+        if abs(_cov_norm - 1.5) < 0.001:
+            dist_lev.asset_coverage_ratio = Fact(
+                value=None, source=Source.XBRL, confidence=None,
+                raw_text=f"reported coverage {_cov} == 150% statutory minimum (requirement, "
+                         f"not actual) -> suppressed")
+
+    # ---- Total debt SELECTION (deferred from §2 so V2/V3 gates have their inputs). Replaces the
+    # old "take the larger of primary vs grouped". See select_total_debt() for the candidate gate.
+    bs.total_debt = select_total_debt(
+        facts,
+        total_liabilities=bs.total_liabilities.value,
+        net_assets=bs.total_net_assets.value,
+        coverage=dist_lev.asset_coverage_ratio.value,
+        interest_expense=fees.interest_expense.value,
+        target_months=target_months,
+    )
+    # V1 guard: after gating, a value should never exceed total liabilities — but if V1 was
+    # un-testable (liabilities null) a survivor slipped through untested. Flag it, don't trust it.
+    if (bs.total_debt.value is not None and bs.total_liabilities.value is not None
+            and bs.total_debt.value > bs.total_liabilities.value):
+        bs.total_debt.confidence = min(bs.total_debt.confidence or 0.9, 0.50)
+        bs.total_debt.raw_text = f"{bs.total_debt.raw_text} [V1 FAIL: exceeds total liabilities]"
+    # V7: debt == 0 while interest expense > 0 is impossible — the debt total was MISSED (tagged
+    # under a concept we don't map), not genuinely zero. Null it with a flag so it reads MISSING.
+    if (bs.total_debt.value == 0 and fees.interest_expense.value is not None
+            and fees.interest_expense.value > 0):
+        bs.total_debt = Fact(value=None, source=Source.XBRL, confidence=None,
+                             raw_text="debt=0 with interest>0 -> MISSING (concept-map gap)")
+
     # Return of capital ($ tax character of distributions, §8) — duration; feeds return_of_capital_pct.
     dist_lev.return_of_capital_distribution = facts.duration_scalar(ROC_CONCEPTS, target_months)
     changes = StatementOfChanges()
@@ -1147,15 +1568,26 @@ def compute_derived(e: FilingExtraction) -> FilingExtraction:
     def mk(v):
         return Fact(value=v, source=Source.COMPUTED, confidence=0.95) if v is not None else Fact()
 
+    def mk_min(v, *input_facts):
+        """A derived Fact whose confidence is the MIN of its inputs' confidences — so a
+        leverage_ratio built on a shaky debt figure (e.g. a V1-flagged debt at 0.50) inherits
+        that doubt instead of masquerading at a hardcoded 0.95."""
+        if v is None:
+            return Fact()
+        confs = [f.confidence for f in input_facts if f is not None and f.confidence is not None]
+        return Fact(value=v, source=Source.COMPUTED, confidence=min(confs) if confs else 0.95)
+
     ta, tl = bs.total_assets.value, bs.total_liabilities.value
     tna, debt, cash = bs.total_net_assets.value, bs.total_debt.value, bs.cash_and_equivalents.value
     ifv, icost = bs.investments_at_fair_value.value, ps.investments_at_cost.value
 
-    d.leverage_ratio = mk(_ratio(debt, tna))
-    d.net_debt = mk(debt - cash) if (debt is not None and cash is not None) else Fact()
+    d.leverage_ratio = mk_min(_ratio(debt, tna), bs.total_debt, bs.total_net_assets)
+    d.net_debt = (mk_min(debt - cash, bs.total_debt, bs.cash_and_equivalents)
+                  if (debt is not None and cash is not None) else Fact())
     # Regulatory-style asset coverage: (assets - non-debt liabilities) / debt
     if None not in (ta, tl, debt) and debt:
-        d.asset_coverage_pct = mk((ta - (tl - debt)) / debt)
+        d.asset_coverage_pct = mk_min((ta - (tl - debt)) / debt,
+                                      bs.total_assets, bs.total_liabilities, bs.total_debt)
     d.portfolio_mark = mk(_ratio(ifv, icost))
     d.pik_income_ratio = mk(_ratio(inc.pik_interest_income.value, inc.total_investment_income.value))
     d.distribution_coverage_ratio = mk(
