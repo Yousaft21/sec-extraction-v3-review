@@ -164,6 +164,14 @@ def run(max_funds=None, max_filings=None, since_year=SINCE_YEAR) -> None:
                         transient = any(k in msg.lower() for k in
                                         ("timeout", "timed out", "connect", "readerror",
                                          "remoteprotocol", "temporarily"))
+                        # Under EDGAR load the XBRL object comes back degraded: no 'concept'
+                        # column (KeyError('concept')) or a malformed period_of_report
+                        # (TypeError). These are transient too — retry like a timeout rather
+                        # than dropping the filing. Was quietly losing ~15 recent (2023-2025)
+                        # filings every run; the 3-attempt cap still logs a genuinely
+                        # persistent KeyError/TypeError as an error.
+                        if not transient and isinstance(ex, (KeyError, TypeError)):
+                            transient = True
                         if transient and attempt < 2:
                             time.sleep(2 * (attempt + 1))   # backoff, then retry
                             continue

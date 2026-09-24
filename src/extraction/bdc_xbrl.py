@@ -148,6 +148,27 @@ DEBT_GROUPS = {
 # Flat list retained for any callers that still want the raw component universe.
 DEBT_SUM_CONCEPTS = [c for group in DEBT_GROUPS.values() for c in group]
 
+# Groups used to construct the "sum of specific components" debt candidate. Same as DEBT_GROUPS
+# but with us-gaap:NotesPayable prepended to the notes slot. DEBT_GROUPS excludes it because some
+# filers use NotesPayable as their grand-total borrowings line — but that made the component sum
+# miss the notes entirely when a filer reports NotesPayable (notes) alongside a distinct
+# LineOfCredit (revolver): Gladstone Capital has NotesPayable 192.7M + LineOfCredit 213.2M = 405.9M
+# true debt. Because the slot takes MAX-within-group, a filer where NotesPayable IS the aggregate
+# of present note concepts still dedupes to NotesPayable (no double count); NotesPayable also stays
+# an aggregate TOTAL candidate, so a fund where it is the true grand total selects it as a total
+# (its component sum equals it, not larger).
+DEBT_GROUPS_FOR_SUM = {g: list(cs) for g, cs in DEBT_GROUPS.items()}
+DEBT_GROUPS_FOR_SUM["notes"] = ["us-gaap:NotesPayable"] + DEBT_GROUPS_FOR_SUM["notes"]
+
+# Funds with SBA/SBIC exemptive relief — asset coverage excludes SBA debentures, so coverage-
+# implied debt understates balance-sheet debt. Used for the one-sided V2 (debt must be >= implied)
+# and to skip the V2 tie-break in selection. Single source of truth (validators imports this).
+SBIC_CIKS = {
+    "0001377936", "0000017313", "0001143513", "0001085869", "0001326003",
+    "0001379785", "0001487918", "0001655050", "0001508171", "0001490349",
+    "0000814083", "0001396440",
+}
+
 # Some filers (e.g. Oxford Square's baby bonds) tag debt/interest PER INSTRUMENT on this axis
 # with no undimensioned fund-level total at all. Reassessment (diagnostic pass, this session):
 # 195/190 total_debt/interest_expense nulls investigated by re-scanning each null filing's full
@@ -1123,94 +1144,143 @@ def _reconcile_scale(rows: dict[str, dict], member_scale: dict[str, str],
     return list(rows.values())  # no clean scale fix -> leave for the Layer-2 gate
 
 
-def select_total_debt(facts, total_liabilities: float | None, net_assets: float | None,
-                      coverage: float | None, interest_expense: float | None,
-                      target_months: int) -> Fact:
-    """Pick total_debt from a gated candidate set instead of "take the larger" (which folded a
-    double-counted component sum over a correct balance-sheet total — Investcorp 207M vs 137M).
+def _annualized_interest(interest_expense, target_months):
+    if interest_expense is None or not target_months:
+        return interest_expense
+    return interest_expense * (12.0 / target_months)
 
-    Candidates: each AGGREGATE/balance-sheet total concept ALONE (priority order), the grouped
-    sum of SPECIFIC components only (aggregates excluded, so a total is never summed into itself),
-    and the per-instrument axis as a last resort. Every candidate that exceeds total_liabilities
-    fails V1 and is dropped (debt is a subset of liabilities — exceeding it is a double-count).
-    Among survivors: if a reported asset coverage is available, take the one closest to the
-    coverage-implied debt; otherwise prefer a balance-sheet total that also passes V3 (annualized
-    interest / debt in [2%, 15%]) over a constructed component sum. If nothing passes V1, flag and
-    return null rather than emit an impossible number (the LLM concept-map tier picks it up later).
-    """
-    V1_TOL = 1.005  # allow rounding/issuance-cost noise vs total_liabilities
 
-    # (kind, priority, concept_label, value, raw). kind: "total" (tagged aggregate/BS total),
-    # "component_sum" (constructed), "axis" (per-instrument last resort).
+def debt_implied(total_assets, total_liabilities, coverage):
+    """Coverage-implied debt = (total_assets - total_liabilities) / (coverage - 1). Uses total
+    EQUITY (TA - TL), NOT common net assets — otherwise preferred-stock / NCI funds (Prospect,
+    whose common NA is ~69% of TA-TL) get an understated implied and are mis-selected."""
+    if coverage is None or total_assets is None or total_liabilities is None:
+        return None
+    cov = coverage / 100.0 if coverage > 10 else coverage
+    if cov <= 1.0:
+        return None
+    return (total_assets - total_liabilities) / (cov - 1.0)
+
+
+def _scale_normalize_debt(value, total_liabilities, ann_interest):
+    """Rescale a per-instrument debt value reported in thousands/millions (magnitude >2 orders
+    below the balance sheet) up to full dollars. Oxford Square tags DebtInstrumentCarryingAmount
+    as 123.0 (decimals=1) meaning $123M against $126M liabilities. Returns (value, note_suffix)."""
+    if value is None or value <= 0 or not total_liabilities or total_liabilities <= 0:
+        return value, ""
+    if value >= total_liabilities / 100.0:
+        return value, ""
+    for factor, unit in ((1e6, "millions"), (1e3, "thousands")):
+        scaled = value * factor
+        if total_liabilities / 100.0 < scaled <= total_liabilities * 1.005:
+            if ann_interest is None or (0.02 <= ann_interest / scaled <= 0.15):
+                return scaled, f" [scaled x{int(factor):,}: reported in {unit}]"
+    return value, ""
+
+
+def _debt_candidates_from_facts(facts) -> list[dict]:
+    """Build the debt-candidate set from a FactSet. kind: 'total' (tagged aggregate/BS total),
+    'component_sum' (grouped specific components incl. NotesPayable-as-notes), 'axis' (per-
+    instrument last resort). Same structure the debt cache builds, so both feed select_total_debt."""
     cands: list[dict] = []
     for i, concept in enumerate(AGGREGATE_DEBT_CONCEPTS):
         f = facts.scalar([concept])
         if f.value is not None:
             cands.append({"kind": "total", "priority": i, "label": concept.split(":")[-1],
-                          "value": float(f.value), "raw": f.raw_text or concept.split(":")[-1]})
-    grouped = facts.grouped_debt_sum(DEBT_GROUPS)
+                          "value": float(f.value), "note": f.raw_text or concept.split(":")[-1]})
+    grouped = facts.grouped_debt_sum(DEBT_GROUPS_FOR_SUM)
     if grouped.value is not None:
         cands.append({"kind": "component_sum", "priority": 99, "label": "components",
-                      "value": float(grouped.value), "raw": grouped.raw_text})
+                      "value": float(grouped.value), "note": grouped.raw_text})
     axis = facts.axis_scalar(DEBT_INSTRUMENT_CONCEPTS)
     if axis.value is not None:
-        cands.append({"kind": "axis", "priority": 98, "label": "per-instrument-axis",
-                      "value": float(axis.value), "raw": axis.raw_text})
+        cands.append({"kind": "axis", "priority": 98, "label": axis.raw_text or "axis",
+                      "value": float(axis.value), "note": axis.raw_text or "per-instrument axis"})
+    return cands
 
+
+def select_total_debt(candidates, *, total_assets=None, total_liabilities=None,
+                      coverage=None, interest_expense=None, target_months=3,
+                      is_sbic=False, prior_debt=None, interest_reliable=True) -> Fact:
+    """Select total_debt from a pre-built candidate list (debt-leverage rework v2). Rules:
+      * V1: drop candidates exceeding total_liabilities (a double-count).
+      * Scale-normalize per-instrument axis values reported in thousands/millions.
+      * (#4) reject a candidate whose annualized interest / AVERAGE debt > 15% (debt implausibly
+        small vs its interest cost) — but ONLY when interest is reliable (passes V6, not YTD);
+        else keep it and let the flag stand. Average debt = (prior_debt + value)/2 when a prior
+        quarter-end is supplied, else period-end.
+      * Prefer a V1-passing balance-sheet TOTAL; use the component SUM only when it EXCEEDS the
+        chosen total (the total was partial — Gladstone). Never a component over a complete total.
+        Coverage-implied debt (V2) is a TIE-BREAK among clean totals only, never the primary
+        selector (the old primary-coverage-selector undercounted Prospect and the SBIC funds).
+    """
+    V1_TOL = 1.005
+    ann = _annualized_interest(interest_expense, target_months)
+    implied = debt_implied(total_assets, total_liabilities, coverage)
+
+    cands = [dict(c) for c in candidates]
     if not cands:
         return Fact()
+    for c in cands:  # scale-normalize per-instrument axis facts
+        if c["kind"] == "axis":
+            nv, suffix = _scale_normalize_debt(c["value"], total_liabilities, ann)
+            if suffix:
+                c["value"], c["note"] = nv, c["note"] + suffix
 
-    # V1 filter — drop any candidate exceeding total liabilities (provably a double-count).
     if total_liabilities is not None:
-        survivors = [c for c in cands if c["value"] <= total_liabilities * V1_TOL]
+        surv = [c for c in cands if c["value"] <= total_liabilities * V1_TOL]
     else:
-        survivors = list(cands)  # no liabilities to test against — keep all, flag downstream
-    if not survivors:
-        hi = max(cands, key=lambda c: c["value"])
-        return Fact(value=None, source=Source.XBRL, confidence=None,
-                    raw_text=f"no debt candidate <= total liabilities "
-                             f"({total_liabilities:,.0f}); largest was {hi['label']} "
-                             f"{hi['value']:,.0f} -> MISSING (V1)")
+        surv = list(cands)
+    dropped_v1 = [c for c in cands if c not in surv]
 
-    # V3 helper: annualized interest / debt within a plausible borrowing-cost band.
-    def passes_v3(value: float) -> bool:
-        if interest_expense is None or value <= 0:
+    def avg_debt(v):
+        return (prior_debt + v) / 2.0 if prior_debt is not None else v
+
+    def reject(c):
+        if not interest_reliable or ann is None or c["value"] <= 0:
             return False
-        ann = interest_expense * (12.0 / target_months) if target_months else interest_expense
-        return 0.02 <= ann / value <= 0.15
+        return (ann / avg_debt(c["value"])) > 0.15
+    rejected = [c for c in surv if reject(c)]
+    surv = [c for c in surv if not reject(c)]
 
-    # (a) coverage-implied debt available -> closest survivor to it.
-    if coverage is not None and net_assets is not None:
-        cov_norm = coverage / 100.0 if coverage > 10 else coverage
-        if cov_norm > 1.0:
-            implied = net_assets / (cov_norm - 1.0)
-            best = min(survivors, key=lambda c: abs(c["value"] - implied))
-            return Fact(value=best["value"], source=Source.XBRL, confidence=0.90,
-                        raw_text=f"{best['raw']} [closest to coverage-implied "
-                                 f"{implied:,.0f}]")
+    if not surv:
+        why = []
+        if dropped_v1 and total_liabilities is not None:
+            hi = max(dropped_v1, key=lambda c: c["value"])
+            why.append(f"{hi['label']} {hi['value']:,.0f} > liab {total_liabilities:,.0f} (V1)")
+        if rejected:
+            why.append(f"{len(rejected)} rejected: ann-int/avg-debt>15%")
+        return Fact(value=None, source=Source.XBRL, confidence=None,
+                    raw_text=("MISSING — " + "; ".join(why)) if why else "MISSING")
 
-    totals = sorted([c for c in survivors if c["kind"] == "total"], key=lambda c: c["priority"])
-    comp = next((c for c in survivors if c["kind"] == "component_sum"), None)
+    def passes_v3(v):
+        return ann is not None and v > 0 and 0.02 <= ann / v <= 0.15
 
-    # (b) prefer a balance-sheet total that also passes V3.
-    for c in totals:
-        if passes_v3(c["value"]):
-            return Fact(value=c["value"], source=Source.XBRL, confidence=0.95,
-                        raw_text=f"{c['raw']} [balance-sheet total, passes V1+V3]")
-    # (c) a constructed component sum that passes V1 (may not pass V3 — e.g. Kayne's
-    #     revolver-only 75M undercount, left for the concept-map tier; V2/V3 flag it).
+    totals = sorted([c for c in surv if c["kind"] == "total"], key=lambda c: c["priority"])
+    comp = next((c for c in surv if c["kind"] == "component_sum"), None)
+    axis = next((c for c in surv if c["kind"] == "axis"), None)
+
+    if totals:
+        v3_totals = [c for c in totals if passes_v3(c["value"])]
+        if v3_totals and implied is not None and not is_sbic and len(v3_totals) > 1:
+            best, tag, conf = (min(v3_totals, key=lambda c: abs(c["value"] - implied)),
+                               "balance-sheet total [V2 tie-break]", 0.90)
+        elif v3_totals:
+            best, tag, conf = v3_totals[0], "balance-sheet total, passes V1+V3", 0.95
+        else:
+            best, tag, conf = totals[0], "balance-sheet total, V1 only (V3 out of band)", 0.72
+        if comp is not None and comp["value"] > best["value"] * 1.01:
+            return Fact(value=comp["value"], source=Source.XBRL, confidence=0.85,
+                        raw_text=f"{comp['note']} [component sum > total {best['label']} "
+                                 f"{best['value']:,.0f}; total partial]")
+        return Fact(value=best["value"], source=Source.XBRL, confidence=conf,
+                    raw_text=f"{best['note']} [{tag}]")
     if comp is not None:
         return Fact(value=comp["value"], source=Source.XBRL, confidence=0.85,
-                    raw_text=f"{comp['raw']} [component sum, passes V1]")
-    # (d) a balance-sheet total that passes V1 but not V3 — weaker, flagged.
-    if totals:
-        c = totals[0]
-        return Fact(value=c["value"], source=Source.XBRL, confidence=0.70,
-                    raw_text=f"{c['raw']} [balance-sheet total, V1 only — V3 out of band]")
-    # (e) last resort: per-instrument axis.
-    ax = next((c for c in survivors if c["kind"] == "axis"), None)
-    if ax is not None:
-        return Fact(value=ax["value"], source=Source.XBRL, confidence=0.70, raw_text=ax["raw"])
+                    raw_text=f"{comp['note']} [component sum, no V1-passing total]")
+    if axis is not None:
+        return Fact(value=axis["value"], source=Source.XBRL, confidence=0.70,
+                    raw_text=f"{axis['note']} [per-instrument axis]")
     return Fact()
 
 
@@ -1345,13 +1415,14 @@ def extract_filing(company, filing, cik: str, form: str) -> FilingExtraction:
     # ---- Total debt SELECTION (deferred from §2 so V2/V3 gates have their inputs). Replaces the
     # old "take the larger of primary vs grouped". See select_total_debt() for the candidate gate.
     bs.total_debt = select_total_debt(
-        facts,
+        _debt_candidates_from_facts(facts),
+        total_assets=bs.total_assets.value,
         total_liabilities=bs.total_liabilities.value,
-        net_assets=bs.total_net_assets.value,
         coverage=dist_lev.asset_coverage_ratio.value,
         interest_expense=fees.interest_expense.value,
         target_months=target_months,
-    )
+        is_sbic=str(cik).zfill(10) in SBIC_CIKS,
+    )  # prior_debt / interest_reliable (V6+YTD gate) are applied in the cache-patch pass, not live
     # V1 guard: after gating, a value should never exceed total liabilities — but if V1 was
     # un-testable (liabilities null) a survivor slipped through untested. Flag it, don't trust it.
     if (bs.total_debt.value is not None and bs.total_liabilities.value is not None

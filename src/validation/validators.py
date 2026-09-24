@@ -22,6 +22,7 @@ Run:  uv run python src/validation/validators.py
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -38,23 +39,11 @@ OUT_CSV = DATASET_DIR / "validator_results.csv"
 REG_MINIMUMS = {1.5}  # after normalization; 150 -> 1.5
 TOL = 0.02  # 2% relative tolerance for identity-type checks
 
-# Funds with SBA/SBIC exemptive relief — asset coverage excludes SBA debentures, so the
-# coverage-implied debt legitimately understates balance-sheet debt (V2 excluded).
-# CIKs confirmed from filings; extend as found.
-SBIC_CIKS = {
-    "0001377936",  # Saratoga Investment Corp (SBIC subsidiaries)
-    "0000017313",  # Capital Southwest (SBA debentures under relief)
-    "0001143513",  # Gladstone Capital
-    "0001085869",  # Gladstone Investment
-    "0001326003",  # Golub Capital BDC (has SBIC)
-    "0001379785",  # Barings BDC
-    "0001487918",  # OFS Capital (SBIC)
-    "0001655050",  # TriplePoint (SBIC)
-    "0001508171",  # Stellus (SBIC)
-    "0001490349",  # PhenixFIN
-    "0000814083",  # Main Street (SBIC)
-    "0001396440",  # Main Street Capital
-}
+# Funds with SBA/SBIC exemptive relief — asset coverage excludes SBA debentures, so coverage-
+# implied debt legitimately understates balance-sheet debt. Single source of truth lives in
+# bdc_xbrl (the selector uses it too); imported here so V2 and selection never drift apart.
+sys.path.insert(0, str(PROJECT_ROOT / "src" / "extraction"))
+from bdc_xbrl import SBIC_CIKS  # noqa: E402
 
 
 def _norm_coverage(cov: float | None) -> float | None:
@@ -114,23 +103,29 @@ def v2_debt_vs_coverage(df: pd.DataFrame) -> pd.DataFrame:
     out["is_sbic"] = out["cik"].isin(SBIC_CIKS)
 
     def implied(r):
+        # implied debt = (total_assets - total_liabilities) / (coverage - 1), i.e. total EQUITY
+        # over (cov-1). Uses TA-TL, NOT common net assets, so preferred/NCI funds (Prospect) are
+        # not understated. Matches bdc_xbrl.debt_implied (the selector's tie-break).
         c = r["cov_norm"]
-        na = r["total_net_assets"]
-        if c is None or na is None or pd.isna(na) or c <= 1.0:
+        ta, tl = r["total_assets"], r["total_liabilities"]
+        if c is None or c <= 1.0 or pd.isna(ta) or pd.isna(tl):
             return None
-        return na / (c - 1.0)
+        return (ta - tl) / (c - 1.0)
 
     out["implied_debt"] = out.apply(implied, axis=1)
 
     def status(r):
-        if r["cov_norm"] is None:
+        if r["cov_norm"] is None or pd.isna(r["cov_norm"]):
             return "no_coverage"
         if r["is_reg_min"]:
             return "reg_min_captured"  # extraction grabbed the requirement, not actual
-        if r["is_sbic"]:
-            return "sbic_excluded"
-        if r["implied_debt"] is None or r["total_debt"] is None or pd.isna(r["total_debt"]):
+        if (r["implied_debt"] is None or pd.isna(r["implied_debt"])
+                or r["total_debt"] is None or pd.isna(r["total_debt"])):
             return "insufficient"
+        # SBIC filers: ONE-SIDED. Asset coverage excludes SBA debentures, so balance-sheet debt
+        # legitimately EXCEEDS implied — pass when debt >= implied (5% tol), flag only if below.
+        if r["is_sbic"]:
+            return "sbic_pass" if r["total_debt"] >= r["implied_debt"] * 0.95 else "sbic_below_implied"
         rel = abs(r["total_debt"] - r["implied_debt"]) / r["implied_debt"] if r["implied_debt"] else None
         if rel is None:
             return "insufficient"
@@ -216,7 +211,8 @@ def run(df: pd.DataFrame | None = None, label: str = "current") -> dict:
         "V1_debt_gt_liabilities": int(v1.sum()),
         "V2_reg_min_captured": int((v2["v2_status"] == "reg_min_captured").sum()),
         "V2_fail_coverage": int((v2["v2_status"] == "FAIL").sum()),
-        "V2_sbic_excluded": int((v2["v2_status"] == "sbic_excluded").sum()),
+        "V2_sbic_pass(debt>=implied)": int((v2["v2_status"] == "sbic_pass").sum()),
+        "V2_sbic_below_implied": int((v2["v2_status"] == "sbic_below_implied").sum()),
         "V3_ratio_out_of_band": int(v3.sum()),
         "V4_ie_gt_expenses": int(v4_ie.sum()),
         "V4_amort_gt_ie": int(v4_amort.sum()),

@@ -19,6 +19,11 @@ data/dataset/
 # Per-run console logs (tee'd from run_extraction.py)
 data/_run_*.log
 
+# Offline debt-reconciliation cache (raw candidate facts) + its subset list — local scratch,
+# rebuildable from EDGAR via src/validation/build_debt_cache.py
+data/cache/
+data/cache_subset.json
+
 # Per-machine download progress (last_checked per fund). Local, NOT shared across
 # machines on purpose — see src/downloader/download_state.py for why.
 data/download_state.csv
